@@ -110,3 +110,11 @@ screenshots/          the two images above
 attempts.md           change log, one line per attempt
 checks/               verification screenshots and grabs (not committed)
 ```
+
+---
+
+*Built, flown and verified end-to-end by* **Qwen4-35B-A3B-oQ4e-mtp** *(mlx-community, served
+locally via mlx) — one HTML file, no external assets, and every number above observed in a
+real browser before it was written down. Proud of what this file does: a whole flight sim,
+terrain and rings and engine sound included, that a model wrote, flew with real key presses
+and landed.*
