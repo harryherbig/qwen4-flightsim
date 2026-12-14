@@ -1,0 +1,712 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prop Flight</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #87b6d9; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; z-index: 5;
+    font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #eaf4ff; text-shadow: 0 1px 2px rgba(0,0,0,.55);
+    background: rgba(10, 25, 40, .55); border: 1px solid rgba(255,255,255,.18);
+    border-radius: 8px; padding: 10px 14px; pointer-events: none; white-space: pre;
+  }
+  #hud .warn { color: #ffd257; }
+  #ringdir {
+    position: fixed; top: 12px; right: 12px; z-index: 5; text-align: center;
+    font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #ffd257; text-shadow: 0 1px 2px rgba(0,0,0,.55);
+    background: rgba(10, 25, 40, .55); border: 1px solid rgba(255,255,255,.18);
+    border-radius: 8px; padding: 8px 14px; pointer-events: none;
+  }
+  #ringarrow { display: inline-block; font-size: 22px; line-height: 1; }
+  #msg {
+    position: fixed; top: 18%; left: 0; right: 0; z-index: 6; text-align: center;
+    font: 700 42px/1.2 system-ui, sans-serif; color: #fff;
+    text-shadow: 0 2px 10px rgba(0,0,0,.6); pointer-events: none; opacity: 0; transition: opacity .3s;
+  }
+  #msg.show { opacity: 1; }
+  #help {
+    position: fixed; bottom: 10px; left: 12px; z-index: 5;
+    font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; color: #eaf4ff;
+    text-shadow: 0 1px 2px rgba(0,0,0,.55); background: rgba(10,25,40,.45);
+    border-radius: 6px; padding: 6px 10px; pointer-events: none;
+  }
+</style>
+<script type="importmap">
+{ "imports": { "three": "./lib/three/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="hud"></div>
+<div id="ringdir"><span id="ringarrow">▲</span><br><span id="ringdist">—</span></div>
+<div id="msg"></div>
+<div id="help">W/S throttle &nbsp; ArrowUp/Down pitch &nbsp; ArrowLeft/Right or A/D bank &nbsp; Space brake &nbsp; R reset &nbsp; M sound</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { createNoise2D } from './lib/simplex-noise.js';
+
+// ---------------------------------------------------------------- constants
+const RUNWAY_Y   = 6;      // runway plateau elevation (sea level is y = 0)
+const GEAR_H     = 1.02;   // wheel-bottom offset below plane origin
+const WATER_Y    = 0;
+const THRUST     = 14;     // m/s^2 at full throttle
+const DRAG       = 0.012;
+const ROLL_GRAV  = 5;
+const BRAKE      = 9;
+const V_STALL    = 16;     // m/s — below this the wing can't hold the plane up (sink + nose drop)
+const PITCH_RATE = 1.15;   // rad/s at full elevator
+const ROLL_RATE  = 2.4;    // rad/s at full aileron
+const GRAV       = 9.8;
+const MAX_PITCH  = 1.15;   // rad (~66 deg)
+const TOUCHDOWN_VS = 12;   // m/s — touchdown is judged only in AIR; slower descent = landing, faster = crash (lenient)
+
+// ---------------------------------------------------------------- renderer / scene
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;   // PCFSoftShadowMap was removed in r187
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xcfe3f0, 600, 3600);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.5, 12000);   // near 0.5: depth precision at km distances
+
+// ---------------------------------------------------------------- sky, sun, lights
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, fog: false,
+  uniforms: {
+    top:     { value: new THREE.Color(0x2e66c8) },
+    horizon: { value: new THREE.Color(0xd7ecf7) },
+  },
+  vertexShader: `
+    varying vec3 vPos;
+    void main() { vPos = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    uniform vec3 top; uniform vec3 horizon; varying vec3 vPos;
+    void main() {
+      float h = clamp(normalize(vPos).y, 0.0, 1.0);
+      gl_FragColor = vec4(mix(horizon, top, pow(h, 0.55)), 1.0);
+    }`,
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(7000, 24, 12), skyMat);
+scene.add(sky);
+
+const hemi = new THREE.HemisphereLight(0xbfd9ff, 0x3e5b34, 0.85);
+scene.add(hemi);
+
+const sunDir = new THREE.Vector3(0.55, 0.62, 0.35).normalize();
+const sun = new THREE.DirectionalLight(0xfff1d6, 2.4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -80, right: 80, top: 80, bottom: -80, near: 10, far: 1200 });
+sun.shadow.camera.updateProjectionMatrix();   // r187 does not refresh it for us
+sun.shadow.bias = 0;
+sun.shadow.normalBias = 0.6;      // no acne shimmer at 0.156 m/texel
+scene.add(sun, sun.target);
+
+function radialTexture(stops) {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(64, 64, 2, 64, 64, 64);
+  for (const [o, col] of stops) grad.addColorStop(o, col);
+  g.fillStyle = grad; g.fillRect(0, 0, 128, 128);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: radialTexture([[0, 'rgba(255,252,235,1)'], [0.25, 'rgba(255,238,170,0.9)'], [1, 'rgba(255,220,120,0)']]),
+  transparent: true, depthWrite: false, fog: false,
+}));
+sunSprite.scale.set(900, 900, 1);
+scene.add(sunSprite);
+
+// ---------------------------------------------------------------- terrain
+const noise2D = createNoise2D();
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function baseHeight(x, z) {
+  let h = 0, amp = 1, freq = 1 / 950, sum = 0;
+  for (let o = 0; o < 4; o++) { h += noise2D(x * freq, z * freq) * amp; sum += amp; amp *= 0.52; freq *= 2.15; }
+  h /= sum;
+  let m = 2.4 + Math.pow(Math.max(0, h), 1.35) * 48;                 // mountains; +2.4 inland floor keeps beach/sea colours off inland flats
+  m += (noise2D(x / 300 + 41, z / 300 - 23) * 0.5 + 0.5) * 5.5;      // rolling hills
+  const fall = smoothstep(1600, 2500, Math.hypot(x, z));             // island edge sinks into the sea
+  return m * (1 - fall) + (-16) * fall;
+}
+
+// flat plateau around the runway corridor (|x| <= 28, z in [-60, 680])
+function terrainHeight(x, z) {
+  const h = baseHeight(x, z);
+  const dx = Math.max(Math.abs(x) - 28, 0);
+  const dz = Math.max(Math.max(-60 - z, z - 680), 0);
+  const t = 1 - smoothstep(0, 120, Math.hypot(dx, dz));
+  return lerp(h, RUNWAY_Y, t);
+}
+
+// asphalt slab footprint and the height the wheels actually roll on
+const STRIP = { halfW: 18, z0: 0, z1: 640, top: RUNWAY_Y + 0.2 };
+function groundHeightAt(x, z) {
+  const t = terrainHeight(x, z);
+  return (Math.abs(x) <= STRIP.halfW && z >= STRIP.z0 && z <= STRIP.z1) ? Math.max(t, STRIP.top) : t;
+}
+
+const T_SIZE = 5200, T_SEG = 640;
+let terra = new THREE.PlaneGeometry(T_SIZE, T_SIZE, T_SEG, T_SEG);
+terra.rotateX(-Math.PI / 2);
+{
+  const p = terra.attributes.position;
+  for (let i = 0; i < p.count; i++) p.setY(i, terrainHeight(p.getX(i), p.getZ(i)));
+}
+terra.computeVertexNormals();   // indexed grid: shared vertices give smooth normals
+{
+  const p = terra.attributes.position, n = terra.attributes.normal;
+  const colors = new Float32Array(p.count * 3);
+  const c = new THREE.Color();
+  const cSeaDeep = new THREE.Color(0x14404f), cSea = new THREE.Color(0x2c5e6e), cSand = new THREE.Color(0xe7d8a3),
+        cGrass = new THREE.Color(0x6fae4e), cForest = new THREE.Color(0x39703a),
+        cRock = new THREE.Color(0x8a8578), cSnow = new THREE.Color(0xf4f8fc);
+  for (let i = 0; i < p.count; i++) {
+    const h = p.getY(i);
+    const cx = p.getX(i), cz = p.getZ(i);
+    const slope = 1 - n.getY(i);
+    const v = noise2D(cx * 0.012 + 7, cz * 0.012 - 3) * 0.5 + 0.5;
+    const hw = h + (v - 0.5) * 2.4;                       // warp band edges so they are not perfect contours
+    if (hw < -0.15) c.lerpColors(cSeaDeep, cSea, smoothstep(-14, -0.15, hw));   // seabed darkens with depth
+    else if (hw < 1.8) c.copy(cSand).offsetHSL(0, 0, (v - 0.5) * 0.05);
+    else if (hw < 13) c.lerpColors(cGrass, cForest, smoothstep(3.5, 12, hw) * (0.55 + 0.45 * v));
+    else if (hw < 24) c.lerpColors(cForest, cRock, smoothstep(14, 23, hw));
+    else c.lerpColors(cRock, cSnow, smoothstep(24, 32, hw) * (0.65 + 0.35 * v));
+    if (slope > 0.45 && hw > 2.5) c.lerp(cRock, smoothstep(0.45, 0.75, slope));
+    c.multiplyScalar(0.94 + 0.12 * (noise2D(cx * 0.05 - 11, cz * 0.05 + 5) * 0.5 + 0.5));  // per-vertex brightness jitter
+    colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
+  }
+  terra.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+}
+const terrain = new THREE.Mesh(terra, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0 }));
+terrain.receiveShadow = true;
+scene.add(terrain);
+
+// ---------------------------------------------------------------- water
+// ripple normal map so the sea sparkles and drifts without moving geometry
+function waterNormalTexture() {
+  const S = 128, c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d'), img = g.createImageData(S, S);
+  const H = (x, y) => noise2D(x * 0.09, y * 0.09) + 0.5 * noise2D(x * 0.23 + 9, y * 0.23 - 4);
+  const n = new THREE.Vector3();
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    n.set(-(H(x + 1, y) - H(x - 1, y)) * 2, -(H(x, y + 1) - H(x, y - 1)) * 2, 1).normalize();
+    const i = (y * S + x) * 4;
+    img.data[i] = (n.x * 0.5 + 0.5) * 255; img.data[i + 1] = (n.y * 0.5 + 0.5) * 255;
+    img.data[i + 2] = (n.z * 0.5 + 0.5) * 255; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(160, 160);
+  return t;
+}
+const water = new THREE.Mesh(
+  new THREE.PlaneGeometry(24000, 24000),
+  new THREE.MeshStandardMaterial({
+    color: 0x1d6f94, transparent: true, opacity: 0.92, roughness: 0.14, metalness: 0,
+    normalMap: waterNormalTexture(), normalScale: new THREE.Vector2(0.4, 0.4),
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,  // never depth-fight the seabed
+  })
+);
+water.rotation.x = -Math.PI / 2;
+water.position.y = WATER_Y;
+scene.add(water);
+
+// ---------------------------------------------------------------- runway
+const runway = new THREE.Group();
+// speckled asphalt so the slab reads as tarmac, not flat paint
+function asphaltTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#3d3f42'; g.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 9000; i++) {
+    const v = 42 + (Math.random() * 46 | 0);
+    g.fillStyle = `rgb(${v},${v},${v + 2})`;
+    g.fillRect(Math.random() * 256 | 0, Math.random() * 256 | 0, 1 + (Math.random() * 2 | 0), 1 + (Math.random() * 2 | 0));
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(3, 54); t.anisotropy = 8;
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+// thick slab: top 0.2 m above the plateau so the grass cannot z-fight through it
+const strip = new THREE.Mesh(
+  new THREE.BoxGeometry(36, 0.6, 640),
+  new THREE.MeshStandardMaterial({ map: asphaltTexture(), roughness: 0.95, metalness: 0 })
+);
+strip.position.set(0, STRIP.top - 0.3, 320);   // 0.6 thick: top at STRIP.top, bottom buried in terrain
+strip.receiveShadow = true;
+runway.add(strip);
+const markMat = new THREE.MeshBasicMaterial({ color: 0xf3f4f0 });
+for (let z = 30; z <= 610; z += 46) {          // centreline dashes
+  const d = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.06, 14), markMat);
+  d.position.set(0, STRIP.top + 0.04, z); runway.add(d);
+}
+for (const zEnd of [16, 624])                  // threshold "piano keys"
+  for (const x of [-12.5, -7.5, -2.5, 2.5, 7.5, 12.5]) {
+    const k = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.06, 14), markMat);
+    k.position.set(x, STRIP.top + 0.04, zEnd); runway.add(k);
+  }
+for (const x of [-17.2, 17.2]) {               // edge lines
+  const e = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.06, 640), markMat);
+  e.position.set(x, STRIP.top + 0.04, 320); runway.add(e);
+}
+scene.add(runway);
+
+// ---------------------------------------------------------------- trees
+{
+  const trunkGeo = new THREE.CylinderGeometry(0.25, 0.38, 2.2, 6);
+  const crownGeo = new THREE.ConeGeometry(2.3, 5.6, 7);
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b4a2f, roughness: 1 });
+  const crownMat = new THREE.MeshStandardMaterial({ color: 0x2f6b33, roughness: 1, flatShading: true });
+  const spots = [];
+  const rng = (() => { let s = 12345; return () => (s = (s * 16807) % 2147483647) / 2147483647; })();
+  let guard = 0;
+  while (spots.length < 650 && guard++ < 20000) {
+    const x = (rng() * 2 - 1) * 2200, z = (rng() * 2 - 1) * 2200;
+    const h = terrainHeight(x, z);
+    if (h < 3.5 || h > 15) continue;
+    if (Math.abs(x) < 150 && z > -200 && z < 820) continue;   // keep the runway area clear
+    const slope = Math.abs(terrainHeight(x + 6, z) - h) + Math.abs(terrainHeight(x, z + 6) - h);
+    if (slope > 5) continue;
+    spots.push([x, h, z, 0.7 + rng() * 0.8, rng() * Math.PI * 2]);
+  }
+  const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, spots.length);
+  const crowns = new THREE.InstancedMesh(crownGeo, crownMat, spots.length);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), s = new THREE.Vector3();
+  spots.forEach(([x, h, z, sc, rot], i) => {
+    q.setFromAxisAngle(up, rot); s.set(sc, sc, sc);
+    m.compose(new THREE.Vector3(x, h + 1.1 * sc, z), q, s); trunks.setMatrixAt(i, m);
+    m.compose(new THREE.Vector3(x, h + (2.2 + 2.6) * sc, z), q, s); crowns.setMatrixAt(i, m);
+  });
+  trunks.castShadow = crowns.castShadow = true;
+  scene.add(trunks, crowns);
+}
+
+// ---------------------------------------------------------------- clouds
+const cloudTex = radialTexture([[0, 'rgba(255,255,255,0.95)'], [0.55, 'rgba(255,255,255,0.55)'], [1, 'rgba(255,255,255,0)']]);
+const clouds = [];
+{
+  const rng = (() => { let s = 987654321; return () => (s = (s * 48271) % 2147483647) / 2147483647; })();
+  for (let i = 0; i < 42; i++) {
+    const group = new THREE.Group();
+    const puffs = 6 + Math.floor(rng() * 8);
+    for (let j = 0; j < puffs; j++) {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: cloudTex, transparent: true, depthWrite: false, opacity: 0.85 }));
+      const r = 26 + rng() * 46;
+      sp.scale.set(r * 2, r * 1.25, 1);
+      sp.position.set((rng() - 0.5) * r * 3.2, (rng() - 0.5) * r * 0.7, (rng() - 0.5) * r * 2.2);
+      group.add(sp);
+    }
+    group.position.set((rng() - 0.5) * 5200, 200 + rng() * 160, (rng() - 0.5) * 5200);
+    scene.add(group);
+    clouds.push(group);
+  }
+}
+
+// ---------------------------------------------------------------- the plane
+const plane = new THREE.Group();
+{
+  const red = new THREE.MeshStandardMaterial({ color: 0xc8342c, roughness: 0.45, metalness: 0.15 });
+  const white = new THREE.MeshStandardMaterial({ color: 0xf2f2ee, roughness: 0.5, metalness: 0.1 });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x2b2e33, roughness: 0.6, metalness: 0.3 });
+  const glass = new THREE.MeshStandardMaterial({ color: 0x9fd0f0, roughness: 0.1, metalness: 0.4, transparent: true, opacity: 0.55 });
+
+  const fus = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.5, 3.6, 14), red); // nose (-z) fat, tail thin
+  fus.rotation.x = Math.PI / 2;
+  plane.add(fus);
+
+  const cowl = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.48, 0.55, 14), dark);
+  cowl.rotation.x = Math.PI / 2; cowl.position.z = -1.85;
+  plane.add(cowl);
+
+  const spinner = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.38, 10), white);
+  spinner.rotation.x = -Math.PI / 2; spinner.position.z = -2.25;
+  plane.add(spinner);
+
+  const prop = new THREE.Group();                       // spins around z
+  const bladeGeo = new THREE.BoxGeometry(0.14, 1.9, 0.05);
+  const b1 = new THREE.Mesh(bladeGeo, dark);
+  const b2 = new THREE.Mesh(bladeGeo, dark); b2.rotation.z = Math.PI / 2;
+  prop.add(b1, b2);
+  prop.position.z = -2.12;
+  plane.add(prop);
+  plane.userData.prop = prop;
+
+  const blur = new THREE.Mesh(
+    new THREE.CircleGeometry(1.0, 24),
+    new THREE.MeshBasicMaterial({ color: 0x999999, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false })
+  );
+  blur.position.z = -2.14;
+  plane.add(blur);
+  plane.userData.blur = blur;
+
+  const wing = new THREE.Mesh(new THREE.BoxGeometry(8, 0.14, 1.5), white);
+  wing.position.set(0, 0.3, -0.25);
+  plane.add(wing);
+  for (const sx of [-1, 1]) {                           // red wing tips
+    const tip = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.15, 1.5), red);
+    tip.position.set(sx * 3.75, 0.3, -0.25);
+    plane.add(tip);
+  }
+
+  const vstab = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.1, 0.95), red);
+  vstab.position.set(0, 0.62, 1.62);
+  plane.add(vstab);
+  const hstab = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.1, 0.85), white);
+  hstab.position.set(0, 0.28, 1.62);
+  plane.add(hstab);
+
+  const canopy = new THREE.Mesh(new THREE.SphereGeometry(0.42, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), glass);
+  canopy.scale.set(0.9, 0.72, 1.35);
+  canopy.position.set(0, 0.42, -0.55);
+  plane.add(canopy);
+
+  for (const sx of [-1, 1]) {                           // main gear
+    const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.5, 6), dark);
+    strut.position.set(sx * 0.85, -0.55, -0.15);
+    strut.rotation.z = sx * 0.25;
+    plane.add(strut);
+    const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.16, 12), dark);
+    wheel.rotation.z = Math.PI / 2;
+    wheel.position.set(sx * 0.95, -0.78, -0.15);
+    plane.add(wheel);
+  }
+  const tailWheel = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.08, 10), dark);
+  tailWheel.rotation.z = Math.PI / 2;
+  tailWheel.position.set(0, -0.5, 1.5);
+  plane.add(tailWheel);
+
+  plane.traverse(o => { if (o.isMesh) o.castShadow = true; });
+}
+scene.add(plane);
+
+// ---------------------------------------------------------------- flight state
+const flight = {
+  mode: 'GROUND',                    // GROUND | AIR | CRASHED
+  pos: new THREE.Vector3(0, RUNWAY_Y + GEAR_H, 560),
+  heading: 0,                        // 0 = facing -z (down the runway)
+  pitch: 0, roll: 0,
+  speed: 0, vy: 0,
+  throttle: 0,
+  resetTimer: 0,
+};
+
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  initAudio();                                   // AudioContext may only start on a user gesture
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  if (e.code === 'KeyR') resetFlight();
+  if (e.code === 'KeyM') muted = !muted;
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+function resetFlight() {
+  flight.mode = 'GROUND';
+  flight.pos.set(0, RUNWAY_Y + GEAR_H, 560);
+  flight.heading = 0; flight.pitch = 0; flight.roll = 0;
+  flight.speed = 0; flight.vy = 0; flight.throttle = 0; flight.resetTimer = 0;
+  ch.score = 0; ch.rings = 0; ch.done = false;
+  if (popRing) { scene.remove(popRing); popRing.geometry.dispose(); popRing.material.dispose(); popRing = null; }
+  spawnRing();
+  showMsg('');
+}
+
+const msgEl = document.getElementById('msg');
+let msgTimer = 0;
+function showMsg(text, seconds = 0) {
+  msgEl.textContent = text;
+  msgEl.classList.toggle('show', !!text);
+  msgTimer = seconds;
+}
+
+// ---------------------------------------------------------------- engine sound (WebAudio, no assets)
+let AC = null, eng = null, muted = false;
+function initAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  const master = AC.createGain(); master.gain.value = 0; master.connect(AC.destination);
+  const osc1 = AC.createOscillator(); osc1.type = 'sawtooth';       // engine drone
+  const osc2 = AC.createOscillator(); osc2.type = 'square';         // harmonic buzz
+  const g1 = AC.createGain(); g1.gain.value = 0.5;
+  const g2 = AC.createGain(); g2.gain.value = 0.10;
+  osc1.connect(g1); g1.connect(master);
+  osc2.connect(g2); g2.connect(master);
+  const lfo = AC.createOscillator(); lfo.type = 'sawtooth';         // prop blade chop
+  const lfoG = AC.createGain(); lfoG.gain.value = 0.18;
+  lfo.connect(lfoG); lfoG.connect(g1.gain);
+  const nb = AC.createBuffer(1, AC.sampleRate * 2, AC.sampleRate);  // wind noise
+  const nd = nb.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  const noise = AC.createBufferSource(); noise.buffer = nb; noise.loop = true;
+  const nf = AC.createBiquadFilter(); nf.type = 'lowpass'; nf.frequency.value = 500;
+  const ng = AC.createGain(); ng.gain.value = 0;
+  noise.connect(nf); nf.connect(ng); ng.connect(master);
+  osc1.start(); osc2.start(); lfo.start(); noise.start();
+  eng = { master, osc1, osc2, lfo, ng };
+}
+function updateEngine() {
+  if (!AC || !eng) return;
+  const f = flight, t = AC.currentTime;
+  const dead = muted || f.mode === 'CRASHED';
+  const rpm = 45 + f.throttle * 85 + Math.min(f.speed, 40) * 0.7;   // Hz: idle ~45, full power ~120
+  eng.osc1.frequency.setTargetAtTime(rpm, t, 0.08);
+  eng.osc2.frequency.setTargetAtTime(rpm * 2.02, t, 0.08);
+  eng.lfo.frequency.setTargetAtTime(rpm * 0.25, t, 0.08);
+  eng.master.gain.setTargetAtTime(dead ? 0 : 0.04 + f.throttle * 0.10, t, 0.06);
+  eng.ng.gain.setTargetAtTime(dead ? 0 : Math.min(f.speed, 40) / 40 * 0.05, t, 0.1);
+}
+
+// ---------------------------------------------------------------- ring challenge
+const RING_R = 16, RING_PTS = 100, SET_BONUS = 500, CH_GOAL = 10000;
+const ch = { score: 0, rings: 0, done: false };
+let ringMesh = null, popRing = null, popT = 0;
+const _ringPos = new THREE.Vector3();
+
+function landSpot() {
+  // rings may appear in any direction (a 180 deg turn is allowed), but only over ground
+  for (let i = 0; i < 80; i++) {
+    const a = Math.random() * Math.PI * 2, d = 500 + Math.random() * 400;
+    const x = flight.pos.x + Math.sin(a) * d, z = flight.pos.z - Math.cos(a) * d;
+    if (terrainHeight(x, z) > 4) return { x, z };
+  }
+  for (let i = 0; i < 80; i++) {   // plane far offshore: put the ring on the island instead
+    const a = Math.random() * Math.PI * 2, d = Math.random() * 1300;
+    const x = Math.sin(a) * d, z = 250 + Math.cos(a) * d;
+    if (terrainHeight(x, z) > 4) return { x, z };
+  }
+  return { x: 0, z: 300 };
+}
+function spawnRing() {
+  if (ringMesh) { scene.remove(ringMesh); ringMesh.geometry.dispose(); ringMesh.material.dispose(); }
+  const spot = landSpot();
+  _ringPos.set(spot.x, 0, spot.z);
+  const gy = terrainHeight(spot.x, spot.z);
+  _ringPos.y = clamp(flight.pos.y + (Math.random() - 0.5) * 120, gy + 35, 450);
+  ringMesh = new THREE.Mesh(new THREE.TorusGeometry(RING_R, 1.4, 12, 40),
+    new THREE.MeshStandardMaterial({ color: 0xffb300, emissive: 0xff7b00, emissiveIntensity: 0.55, roughness: 0.4, transparent: true }));
+  ringMesh.position.copy(_ringPos);
+  ringMesh.lookAt(flight.pos);                        // hoop faces the plane: fly straight through it
+  scene.add(ringMesh);
+}
+function updateRing(dt) {
+  if (popRing) {                                      // popped hoop grows and fades out
+    popT += dt;
+    const s = 1 + popT * 2.2;
+    popRing.scale.set(s, s, s);
+    popRing.material.opacity = 1 - popT / 0.35;
+    if (popT > 0.35) { scene.remove(popRing); popRing.geometry.dispose(); popRing.material.dispose(); popRing = null; }
+  }
+  if (!ringMesh) return;
+  if (flight.pos.distanceTo(ringMesh.position) < RING_R) {
+    ch.rings++; ch.score += RING_PTS;
+    if (ch.rings % 5 === 0) { ch.score += SET_BONUS; showMsg(`RING ${ch.rings} — SET BONUS +${SET_BONUS}!`, 2); }
+    else showMsg(`+${RING_PTS}`, 0.9);
+    if (ch.score >= CH_GOAL && !ch.done) { ch.done = true; showMsg(`CHALLENGE COMPLETE — ${CH_GOAL} POINTS!`, 6); }
+    popRing = ringMesh; ringMesh = null; popT = 0;    // the next ring appears right away
+    spawnRing();
+  }
+}
+spawnRing();
+
+// ---------------------------------------------------------------- simulation step
+const _fwd = new THREE.Vector3(), _euler = new THREE.Euler(), _camTarget = new THREE.Vector3();
+
+function step(dt) {
+  const f = flight;
+
+  // throttle
+  if (f.mode !== 'CRASHED') {
+    if (keys['KeyW'] || keys['ShiftLeft']) f.throttle = clamp(f.throttle + dt * 0.55, 0, 1);
+    if (keys['KeyS'] || keys['ControlLeft']) f.throttle = clamp(f.throttle - dt * 0.7, 0, 1);
+  }
+
+  if (f.mode === 'GROUND') {
+    // rolling: throttle accelerates, brakes decelerate, rolling resistance always
+    const a = f.throttle * THRUST - DRAG * f.speed * f.speed - ROLL_GRAV * 0.15 - (keys['Space'] ? BRAKE : 0);
+    f.speed = Math.max(0, f.speed + a * dt);
+    f.pos.addScaledVector(_fwd.set(Math.sin(f.heading), 0, -Math.cos(f.heading)), f.speed * dt);
+    f.pos.y = groundHeightAt(f.pos.x, f.pos.z) + GEAR_H;
+    f.pitch = 0; f.vy = 0;
+    // gentle nose-wheel steering on the ground (heading+ turns right, so left steer decreases it)
+    const steer = (keys['ArrowLeft'] || keys['KeyA'] ? 1 : 0) - (keys['ArrowRight'] || keys['KeyD'] ? 1 : 0);
+    f.heading -= steer * 0.5 * dt * clamp(f.speed / 8, 0, 1);
+    f.roll = lerp(f.roll, steer * 0.06, 1 - Math.exp(-6 * dt));
+    // liftoff: enough speed and the nose is pulled up
+    if ((keys['ArrowUp']) && f.speed > V_STALL * 0.95) {
+      f.mode = 'AIR';
+      f.pitch = 0.18;
+      showMsg('AIRBORNE', 1.6);
+    }
+  } else if (f.mode === 'AIR') {
+    // controls
+    const pitchIn = (keys['ArrowUp'] ? 1 : 0) - (keys['ArrowDown'] ? 1 : 0);
+    const rollIn = (keys['ArrowLeft'] || keys['KeyA'] ? 1 : 0) - (keys['ArrowRight'] || keys['KeyD'] ? 1 : 0);
+    f.pitch = clamp(f.pitch + pitchIn * PITCH_RATE * dt, -MAX_PITCH, MAX_PITCH);
+    if (!pitchIn) f.pitch = lerp(f.pitch, 0, 1 - Math.exp(-0.8 * dt));   // gently self-centres
+    f.roll = lerp(f.roll, rollIn * 0.9, 1 - Math.exp(-5 * dt));
+    f.heading -= Math.sin(f.roll) * 1.1 * dt;                            // banked turns (left bank -> heading down)
+
+    // flight path follows the nose; vy is derived from attitude (no runaway climb)
+    _fwd.set(Math.sin(f.heading) * Math.cos(f.pitch), Math.sin(f.pitch), -Math.cos(f.heading) * Math.cos(f.pitch));
+    f.pos.addScaledVector(_fwd, f.speed * dt);
+    f.vy = f.speed * Math.sin(f.pitch);
+
+    // too slow to fly: sink, and the nose drops
+    if (f.speed < V_STALL) {
+      f.pos.y -= (V_STALL - f.speed) * 0.9 * dt;
+      f.pitch = Math.max(f.pitch - 1.4 * dt, -MAX_PITCH);
+    }
+
+    // speed: thrust vs drag + gravity along the flight path, scaled 1.6 (arcade):
+    // at 1.0 a full-throttle nose-up still equilibrated at 20.6 m/s, above V_STALL=16;
+    // 1.6 makes holding the nose up bleed all the way into the stall, and dives hand speed back fast
+    f.speed += (f.throttle * THRUST - DRAG * f.speed * f.speed - GRAV * Math.sin(f.pitch) * 1.6) * dt;
+    f.speed = Math.max(0, f.speed);
+
+    // Touchdown is judged ONLY here, in the air, when the plane comes down onto the ground.
+    // Rolling on the ground is never judged (GROUND branch).
+    const groundY = groundHeightAt(f.pos.x, f.pos.z) + GEAR_H;
+    if (f.pos.y <= groundY) {
+      if (f.vy < -TOUCHDOWN_VS) {
+        f.mode = 'CRASHED';
+        f.speed = 0; f.vy = 0;
+        showMsg('CRASHED — too hard. Resetting…', 3);
+        f.resetTimer = 3;
+      } else {
+        const descending = f.vy < -0.5;         // came down from the air?
+        f.mode = 'GROUND';
+        f.pos.y = groundY; f.pitch = 0; f.roll = 0; f.vy = 0;
+        if (descending) showMsg('LANDED — nice touchdown! Throttle up and pull up to take off again.', 4);
+        // no auto-reset: you keep rolling where you landed and can take off again from any ground
+      }
+    }
+  } else if (f.mode === 'CRASHED') {
+    f.resetTimer -= dt;
+    if (f.resetTimer <= 0) resetFlight();
+  }
+
+
+  updateRing(dt);
+  updateEngine();
+
+  // ---- visuals follow state
+  plane.position.copy(f.pos);
+  // model yaw must be -heading: Ry(yaw) maps the nose (local -Z) to (-sin yaw, .., -cos yaw),
+  // while motion/camera use (+sin heading, -cos heading); negating keeps the nose on the velocity vector
+  _euler.set(f.pitch, -f.heading, f.roll, 'YXZ');
+  plane.quaternion.setFromEuler(_euler);
+
+  const prop = plane.userData.prop, blur = plane.userData.blur;
+  prop.rotation.z += (2 + f.throttle * 55 + f.speed * 0.4) * dt;
+  blur.material.opacity = clamp((f.speed - 6) / 70, 0, 0.32);
+  water.material.normalMap.offset.x += dt * 0.006;      // slow drift of the ripple normals
+  water.material.normalMap.offset.y += dt * 0.004;
+
+  // chase camera from behind the plane
+  const fx = Math.sin(f.heading), fz = -Math.cos(f.heading);            // horizontal nose direction
+  _camTarget.set(f.pos.x - fx * 9.5, f.pos.y + 3.1, f.pos.z - fz * 9.5);
+  camera.position.lerp(_camTarget, 1 - Math.exp(-5 * dt));
+  camera.lookAt(f.pos.x + fx * 6, f.pos.y + 1.2, f.pos.z + fz * 6);
+
+  // sun + shadow follow the plane; sky follows the camera
+  sun.position.copy(f.pos).addScaledVector(sunDir, 400);
+  sun.target.position.copy(f.pos);
+  sunSprite.position.copy(camera.position).addScaledVector(sunDir, 5200);
+  sky.position.copy(camera.position);
+
+  // clouds drift
+  for (const c of clouds) {
+    c.position.x += 2.2 * dt;
+    if (c.position.x > 2900) c.position.x = -2900;
+  }
+
+  if (msgTimer > 0) { msgTimer -= dt; if (msgTimer <= 0) showMsg(''); }
+}
+
+// ---------------------------------------------------------------- HUD / debug state
+const hudEl = document.getElementById('hud');
+window.__debug = { state: null };
+
+const ringDirEl = document.getElementById('ringdir');
+const ringArrowEl = document.getElementById('ringarrow');
+const ringDistEl = document.getElementById('ringdist');
+function updateHud() {
+  const f = flight;
+  if (ringMesh) {
+    // arrow points at the next ring: 0 deg = dead ahead, 180 deg = behind
+    const dx = ringMesh.position.x - f.pos.x, dz = ringMesh.position.z - f.pos.z;
+    const rel = Math.atan2(dx, -dz) - f.heading;
+    const wrapped = ((rel + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+    ringArrowEl.style.transform = `rotate(${(wrapped * 180 / Math.PI).toFixed(0)}deg)`;
+    ringDistEl.textContent = Math.hypot(dx, ringMesh.position.y - f.pos.y, dz).toFixed(0) + ' m';
+    ringDirEl.style.visibility = 'visible';
+  } else {
+    ringDirEl.style.visibility = 'hidden';
+  }
+  const kmh = (f.speed * 3.6).toFixed(0);
+  const alt = (f.pos.y - GEAR_H - WATER_Y).toFixed(1);
+  hudEl.innerHTML =
+    `MODE   ${f.mode}\n` +
+    `SPEED  ${kmh} km/h  (${f.speed.toFixed(1)} m/s)\n` +
+    `ALT    ${alt} m\n` +
+    `THROTTLE ${(f.throttle * 100).toFixed(0)}%` +
+    `\nSCORE    ${ch.score} / ${CH_GOAL}  (rings ${ch.rings})` +
+    (f.mode === 'AIR' && f.speed < V_STALL ? `\n<span class="warn">STALL — speed below ${V_STALL} m/s</span>` : '') +
+    `\nPOS    ${f.pos.x.toFixed(0)}, ${f.pos.y.toFixed(0)}, ${f.pos.z.toFixed(0)}`;
+  window.__debug.state = {
+    mode: f.mode,
+    speed: +f.speed.toFixed(2),
+    altitude: +(f.pos.y - GEAR_H).toFixed(2),
+    throttle: +f.throttle.toFixed(2),
+    pitch: +f.pitch.toFixed(3),
+    roll: +f.roll.toFixed(3),
+    heading: +f.heading.toFixed(3),
+    vy: +f.vy.toFixed(2),
+    pos: { x: +f.pos.x.toFixed(2), y: +f.pos.y.toFixed(2), z: +f.pos.z.toFixed(2) },
+    camera: { x: +camera.position.x.toFixed(2), y: +camera.position.y.toFixed(2), z: +camera.position.z.toFixed(2) },
+    score: ch.score, rings: ch.rings,
+    terrainAt: +terrainHeight(f.pos.x, f.pos.z).toFixed(2),
+    terrainAtRing: ringMesh ? +terrainHeight(ringMesh.position.x, ringMesh.position.z).toFixed(2) : null,
+    audio: AC && eng ? { state: AC.state, rpm: +eng.osc1.frequency.value.toFixed(1), master: +eng.master.gain.value.toFixed(3), muted } : null,
+    ring: ringMesh ? { x: +ringMesh.position.x.toFixed(2), y: +ringMesh.position.y.toFixed(2), z: +ringMesh.position.z.toFixed(2) } : null,
+  };
+}
+
+// ---------------------------------------------------------------- main loop
+let lastT = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min((now - lastT) / 1000, 0.05);   // THREE.Clock is deprecated in r187
+  lastT = now;
+  step(dt);
+  updateHud();
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(animate);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
